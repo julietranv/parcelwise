@@ -7,7 +7,7 @@ export function buildApp() {
     return { status: 'ok' };
   });
 
-   app.get('/hello', async () => {
+  app.get('/hello', async () => {
     return { message: 'Hi Thuy, your server works!' };
   });
 
