@@ -1,4 +1,6 @@
 import Fastify from 'fastify';
+import { registerOrderRoutes } from './routes/orders.js';
+import { registerReturnRoutes } from './routes/returns.js';
 
 export function buildApp() {
   const app = Fastify({ logger: true });
@@ -10,6 +12,9 @@ export function buildApp() {
   app.get('/hello', async () => {
     return { message: 'Hi Thuy, your server works!' };
   });
+
+  registerOrderRoutes(app);
+  registerReturnRoutes(app);
 
   return app;
 }
