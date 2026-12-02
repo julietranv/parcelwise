@@ -32,13 +32,20 @@ Email forwarding is the main input, carrier APIs fill in delivery status, and a 
 | Manual entry | `POST /orders` and `POST /shipments` | Covers in-store purchases and emails the parser can't read. |
 | Return policies | A `return_policies` table seeded by hand for the retailers you use | Policies change. Store each with an effective date and a source URL, and check them before seeding. |
 
-**Parsing strategy.** One parser per retailer you shop at most (start with 3), plus a generic fallback that finds order numbers, dates and tracking numbers with patterns. Carrier is detected from the tracking number format. Every raw email is kept in S3 so a fixed parser can reprocess old mail.
+**Parsing strategy: a layered pipeline, not one parser per retailer.** Writing a parser for every store doesn't scale, so each email goes through four extraction layers in order. Each layer fills in fields the earlier ones missed, and whatever is still missing goes to a safety net.
+
+1. **Structured data.** Many large retailers embed schema.org markup (`Order`, `ParcelDelivery`) as JSON-LD in their order and shipping emails. One parser reads it for every retailer that includes it.
+2. **General patterns.** Carrier tracking-number formats (verified with the carrier's check digit where it has one), order numbers after labels like "Order #", and dates after phrases like "Arriving" or "Return by". A tracking number alone is enough for the carrier APIs to supply delivery status. The tracking-number pattern always runs, even when another layer succeeded, as a cross-check.
+3. **Platform templates.** Most small shops run on a few e-commerce platforms (Shopify, for example), and shipping emails often come from shared notification services. One parser per platform covers many stores. A dedicated parser is added only for a large retailer that still slips through.
+4. **AI fallback.** Only emails still missing required fields go to a language model (through Amazon Bedrock, if the account's plan includes it, so email data stays in the AWS account) with a strict JSON output format. Its output is never trusted directly: it is validated with Zod, every order and tracking number must appear verbatim in the email text, and tracking numbers must pass the carrier check digit.
+
+**Safety net.** Emails that are still unresolved are marked `unrecognized`, and the user can fix or add orders through the API. `inbound_emails.parse_layer` records which layer succeeded, which gives a parse-coverage metric. The carrier is detected from the tracking number format, and every raw email is kept in S3 so an improved parser can reprocess old mail.
 
 ## Architecture
 
 Four independent paths share one PostgreSQL database (on RDS): bursty background work runs on Lambda, and the always-on REST API runs on ECS Fargate.
 
-1. **Ingest order emails:** Gmail forward rule → SES inbound → S3 bucket (raw emails) → Parser Lambda (retailer parsers) → PostgreSQL
+1. **Ingest order emails:** Gmail forward rule → SES inbound → S3 bucket (raw emails) → Parser Lambda (layered extraction) → PostgreSQL
 2. **Track shipments:** EventBridge schedule → Poller Lambda (adaptive checks) ↔ Carrier APIs (USPS, UPS); the poller writes events to PostgreSQL
 3. **Serve the REST API:** Client (web app or curl) → Load balancer (HTTPS) → API service (Node on ECS Fargate) → PostgreSQL
 4. **Send return reminders:** PostgreSQL → Scheduler Lambda (finds due rows) → SQS queue (with dead-letter queue) → Notifier Lambda → SES outbound → email to the user
@@ -89,6 +96,7 @@ CREATE TABLE inbound_emails (
   received_at     timestamptz NOT NULL,
   parse_status    text NOT NULL DEFAULT 'pending', -- pending | parsed | unrecognized | failed
   parser_version  text,
+  parse_layer     text,                        -- structured_data | patterns | platform | ai; NULL if unrecognized
   error           text
 );
 
@@ -187,12 +195,13 @@ These are the parts interviewers will ask about. Write each one up in the README
 
 1. **Idempotent ingestion.** S3 events are delivered at least once, and users forward the same email twice. The `message_id` unique constraint plus `INSERT … ON CONFLICT DO NOTHING` makes a repeat a no-op.
 2. **Merging out-of-order emails.** The shipping email can arrive before the order email, and one order can ship in several boxes. Upsert orders on `(user_id, retailer_id, external_order_no)`, and attach any number of shipments to an order.
-3. **Parsers that will break.** Retailers change email templates without notice. Keep the raw email in S3, record `parser_version`, flag `unrecognized` emails instead of failing silently, and test each parser against saved, redacted sample emails.
+3. **Parsing thousands of retailers.** Per-retailer parsers don't scale, so extraction is layered: structured data, general patterns, platform templates, then a verified AI fallback (see Parsing strategy). Templates still change without notice, so keep the raw email in S3, record `parser_version` and `parse_layer`, flag `unrecognized` emails instead of failing silently, and test every layer against saved, redacted sample emails.
 4. **Normalizing carriers.** Each carrier has its own status codes. A `CarrierAdapter` interface (`detect`, `track`) maps them all onto one `shipment_status` enum, so the rest of the code never sees carrier formats.
 5. **Adaptive polling.** Check in-transit packages every few hours, out-for-delivery packages more often, and stop at `delivered`. The poller claims due rows with `SELECT … FOR UPDATE SKIP LOCKED`, so parallel workers never check the same package, and backs off on HTTP 429.
 6. **Time zones.** Store `timestamptz`, compute deadlines as end of day in the user's zone, and test the daylight-saving edges. "Returnable through Jan 30" must mean Jan 30 where the user lives.
 7. **Reminders sent exactly once.** The unique `(return_window_id, kind)` row is created when the window is computed. The scheduler enqueues due rows to SQS, and the notifier sets `sent_at` in the same transaction as the send record. Retries skip rows that already have `sent_at`; failures land in a dead-letter queue.
-8. **Privacy.** Emails contain names and home addresses. Encrypt the S3 bucket (SSE-KMS), expire raw emails after 90 days with a lifecycle rule, keep secrets in Secrets Manager, and never commit real emails: test fixtures are redacted.
+8. **Untrusted input to an AI model.** Anyone can email the forwarding address, including text written to manipulate the model (prompt injection). The model only returns data in a fixed schema and never takes actions, and every value it returns is checked against the source email before it is saved.
+9. **Privacy.** Emails contain names and home addresses. Encrypt the S3 bucket (SSE-KMS), expire raw emails after 90 days with a lifecycle rule, keep secrets in Secrets Manager, and never commit real emails: test fixtures are redacted.
 
 **Lambda vs. ECS.** The API runs on ECS Fargate: steady traffic, long-lived database connections and no cold starts. The bursty background jobs (parsing, polling, reminders) run on Lambda. Being able to explain that split is worth more than using either one everywhere.
 
@@ -201,7 +210,7 @@ These are the parts interviewers will ask about. Write each one up in the README
 Five milestones, each one demoable on its own, so the project is resume-ready after milestone 3 even if you stop there.
 
 1. **Core API, local only.** TypeScript API and Postgres in Docker, migrations, manual orders and shipments, return-deadline calculation, unit and integration tests.
-2. **Email ingestion.** Domain plus SES receiving, S3 bucket, parser Lambda, 3 retailer parsers plus the generic fallback, the reprocess endpoint.
+2. **Email ingestion.** SES receiving on a subdomain, S3 bucket, parser Lambda with the layered extraction pipeline (patterns, structured data, verified AI fallback, then one or two platform templates), the reprocess endpoint.
 3. **Shipment tracking.** USPS and UPS adapters, the EventBridge-scheduled poller with adaptive `next_check_at`, the events timeline.
 4. **Reminders.** Scheduler Lambda, SQS queue with a dead-letter queue, SES outbound emails, mark-as-returned.
 5. **Production polish.** Everything in AWS CDK, GitHub Actions CI/CD, CloudWatch alarms and a billing alarm, OpenAPI docs, README with the architecture diagram and a short demo video.
@@ -210,7 +219,7 @@ Five milestones, each one demoable on its own, so the project is resume-ready af
 | --- | --- |
 | Web framework | Fastify (built-in JSON schema validation, generates OpenAPI) |
 | Validation | Zod |
-| Database access and migrations | Drizzle or Prisma |
+| Database access and migrations | Plain SQL with the `pg` driver; `.sql` migrations run by `node-pg-migrate` (no ORM, to keep queries explicit) |
 | Tests | Vitest, plus Testcontainers for a real Postgres in integration tests |
 | Infrastructure | AWS CDK in TypeScript |
 | CI/CD | GitHub Actions: lint, test, `cdk diff` on PRs, deploy on merge |
@@ -219,5 +228,5 @@ Five milestones, each one demoable on its own, so the project is resume-ready af
 **Resume bullets to aim for** (replace the numbers with what you measure):
 
 - Built an order and return-window tracker (Node.js, TypeScript, PostgreSQL, AWS Lambda/ECS/SES/SQS) that turns forwarded emails into a unified order and delivery timeline.
-- Designed idempotent, event-driven email ingestion (SES → S3 → Lambda) with versioned parsers and reprocessing, parsing N% of order emails across M retailers.
+- Designed idempotent, event-driven email ingestion (SES → S3 → Lambda) with a layered parser (structured data, patterns, platform templates, verified AI fallback) and reprocessing, parsing N% of order emails across M retailers.
 - Delivered return-deadline reminders exactly once using SQS, dead-letter queues and database uniqueness constraints; infrastructure fully defined in AWS CDK with CI/CD.
